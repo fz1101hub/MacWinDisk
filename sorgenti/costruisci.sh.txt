@@ -1,0 +1,78 @@
+#!/bin/bash
+# Ricostruisce i due driver (Apple Silicon e Intel) da Linux: ntfs-3g 2026.12.17 + ntfs-3g-macos-utente.patch.txt
+# Servono: autoconf automake libtool pkg-config libgcrypt-dev p7zip-full, zig 0.17.1 (pip install ziglang==0.17.1), rcodesign 0.29.0.
+# Uso: ZIG="python3 -m ziglang" RCODESIGN=/percorso/rcodesign ./costruisci.sh.txt cartella-di-lavoro
+set -eu
+Q=$(cd "$(dirname "$0")" && pwd); W=$(mkdir -p "$1" && cd "$1" && pwd); cd "$W"
+scarica() { [ -f "$1" ] || curl -sSL -o "$1" "$2"; echo "$3  $1" | sha256sum -c -; }
+scarica ntfs.tar.gz https://github.com/tuxera/ntfs-3g/archive/refs/tags/2026.12.17.tar.gz ef5265214fb71bcd3afebc03f6b2da613431d15c6500c3135a2dcf45591e026a
+scarica macfuse.dmg https://github.com/macfuse/macfuse/releases/download/macfuse-5.5.0/macfuse-5.5.0.dmg 92c21ef2db4199bcf5bddc8e6efb57b23ecb9715f74ab38cba2c77ab226d3830
+tar xzf ntfs.tar.gz; (cd ntfs-3g-2026.12.17 && patch -p1 < "$Q/ntfs-3g-macos-utente.patch.txt" && autoreconf -fi >/dev/null 2>&1)
+7z x -y -odmg macfuse.dmg >/dev/null || true; 7z x -y -opkg "dmg/Extras/macFUSE 5.5.0.pkg" >/dev/null || true
+gzip -dc pkg/Core.pkg/Payload > core.cpio; 7z x -y -ocore core.cpio >/dev/null || true; U=$W/core/usr/local; mv "$U/lib/libfuse.la" "$W/"
+mkdir -p pc bin inc/sys cf/CoreFoundation.framework/Headers; sed "s#^prefix=.*#prefix=$U#" "$U/lib/pkgconfig/fuse.pc" > pc/fuse.pc
+# Dichiarazioni minime scritte a mano: qui non c'e' l'SDK di Apple.
+cat > inc/sys/xattr.h <<'H'
+/* Minimal declarations for cross-compiling; values as in the macOS SDK (see setxattr(2)). */
+#ifndef XATTR_MIN_H
+#define XATTR_MIN_H
+#include <sys/types.h>
+#define XATTR_NOFOLLOW 0x0001
+#define XATTR_CREATE   0x0002
+#define XATTR_REPLACE  0x0004
+#define XATTR_MAXNAMELEN 127
+#define XATTR_FINDERINFO_NAME "com.apple.FinderInfo"
+#define XATTR_RESOURCEFORK_NAME "com.apple.ResourceFork"
+ssize_t getxattr(const char *, const char *, void *, size_t, u_int32_t, int);
+int setxattr(const char *, const char *, const void *, size_t, u_int32_t, int);
+int removexattr(const char *, const char *, int);
+ssize_t listxattr(const char *, char *, size_t, int);
+#endif
+H
+cat > cf/CoreFoundation.framework/Headers/CoreFoundation.h <<'H'
+/* Only what ntfs-3g uses (Unicode normalisation). Written for cross-compiling; the real framework is linked at run time. */
+#ifndef CF_MIN_H
+#define CF_MIN_H
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+typedef signed long CFIndex; typedef uint32_t CFStringEncoding; typedef unsigned char Boolean; typedef uint8_t UInt8;
+typedef const void *CFTypeRef; typedef const struct __CFAllocator *CFAllocatorRef;
+typedef const struct __CFString *CFStringRef; typedef struct __CFString *CFMutableStringRef;
+typedef struct { CFIndex location; CFIndex length; } CFRange;
+static inline CFRange CFRangeMake(CFIndex l, CFIndex n) { CFRange r = { l, n }; return r; }
+typedef CFIndex CFStringNormalizationForm;
+enum { kCFStringNormalizationFormD = 0, kCFStringNormalizationFormKD = 1, kCFStringNormalizationFormC = 2, kCFStringNormalizationFormKC = 3 };
+enum { kCFStringEncodingUTF8 = 0x08000100 };
+extern const CFAllocatorRef kCFAllocatorDefault;
+extern void CFRelease(CFTypeRef);
+extern CFStringRef CFStringCreateWithCString(CFAllocatorRef, const char *, CFStringEncoding);
+extern CFMutableStringRef CFStringCreateMutableCopy(CFAllocatorRef, CFIndex, CFStringRef);
+extern void CFStringNormalize(CFMutableStringRef, CFStringNormalizationForm);
+extern CFIndex CFStringGetLength(CFStringRef);
+extern CFIndex CFStringGetBytes(CFStringRef, CFRange, CFStringEncoding, UInt8, Boolean, UInt8 *, CFIndex, CFIndex *);
+#endif
+H
+cat > cf/CoreFoundation.framework/CoreFoundation.tbd <<'H'
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos ]
+install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'
+current-version: 1
+compatibility-version: 150
+exports:
+  - targets:         [ x86_64-macos, arm64-macos ]
+    symbols:         [ _CFRelease, _CFStringCreateMutableCopy, _CFStringCreateWithCString,
+                       _CFStringGetBytes, _CFStringGetLength, _CFStringNormalize, _kCFAllocatorDefault ]
+...
+H
+printf '#!/bin/sh\nexec %s ar "$@"\n' "$ZIG" > bin/ar; printf '#!/bin/sh\nexec %s ranlib "$@"\n' "$ZIG" > bin/ranlib
+for A in aarch64 x86_64; do
+  printf '#!/bin/sh\nexec %s cc -I%s -target %s-macos.15.0 -F%s "$@"\n' "$ZIG" "$W/inc" $A "$W/cf" > bin/$A-cc; chmod +x bin/*
+  (mkdir -p b-$A && cd b-$A
+   PKG_CONFIG_LIBDIR=$W/pc PKG_CONFIG_PATH= CC=$W/bin/$A-cc AR=$W/bin/ar RANLIB=$W/bin/ranlib CFLAGS="-O2 -g0" LDFLAGS="-s" ../ntfs-3g-2026.12.17/configure --host=$A-apple-darwin24 \
+     --with-fuse=external --disable-fuse3 --disable-shared --enable-static --disable-plugins --disable-ldconfig --disable-library --exec-prefix=/usr/local
+   make -C include; make -j4 -C libntfs-3g; make -C src ntfs-3g) > $A.log 2>&1 &
+done; wait
+for x in "aarch64 arm64" "x86_64 x86_64"; do set -- $x; cp b-$1/src/ntfs-3g ntfs-3g-$2; $RCODESIGN sign --binary-identifier it.dischiwindows.ntfs-3g ntfs-3g-$2 2>/dev/null; done
+sha256sum ntfs-3g-arm64 ntfs-3g-x86_64

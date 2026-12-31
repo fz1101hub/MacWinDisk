@@ -1,0 +1,1239 @@
+--- a/include/ntfs-3g/device.h
++++ b/include/ntfs-3g/device.h
+@@ -142,4 +142,18 @@
+ extern int ntfs_device_sector_size_get(struct ntfs_device *dev);
+ extern int ntfs_device_block_size_set(struct ntfs_device *dev, int block_size);
+ 
++/*
++ * What the directory code tells the cache of the raw device (rawcache.h), which
++ * must keep every entry reachable on the disk. "n" is a place, in bytes, or 0 if
++ * unknown.
++ * DEPTH: n is the depth of the next block it writes;
++ * UP: the block at n is about to give entries to the one above it, or to a new
++ *   one;
++ * DOWN: the block at n is about to get an entry from above; DONE: it got it;
++ * REUSE: a new block is about to take the place of an old one.
++ */
++enum { NTFS_HINT_DEPTH, NTFS_HINT_UP, NTFS_HINT_DOWN, NTFS_HINT_DONE,
++	NTFS_HINT_REUSE };
++extern int ntfs_device_index_hint(struct ntfs_device *dev, int what, s64 n);
++
+ #endif /* defined _NTFS_DEVICE_H */
+--- a/libntfs-3g/index.c
++++ b/libntfs-3g/index.c
+@@ -47,6 +47,7 @@
+ #include "bitmap.h"
+ #include "reparse.h"
+ #include "misc.h"
++#include "device.h"
+ 
+ /**
+  * ntfs_index_entry_mark_dirty - mark an index entry dirty
+@@ -81,12 +82,34 @@
+ 	return pos >> icx->vcn_size_bits;
+ }
+ 
++/* Where an index block is on the device, 0 if unknown. */
++static s64 ntfs_ib_where(ntfs_index_context *icx, VCN vcn)
++{
++	ntfs_volume *vol = icx->ni->vol;
++	s64 pos = ntfs_ib_vcn_to_pos(icx, vcn);
++	LCN lcn = ntfs_attr_vcn_to_lcn(icx->ia_na, pos >> vol->cluster_size_bits);
++
++	return lcn < 0 ? 0 : (lcn << vol->cluster_size_bits)
++				+ (pos & (vol->cluster_size - 1));
++}
++
++/* See device.h. */
++static int ntfs_ib_hint(ntfs_index_context *icx, int what, s64 n)
++{
++	return ntfs_device_index_hint(icx->ni->vol->dev, what, n);
++}
++
+ static int ntfs_ib_write(ntfs_index_context *icx, INDEX_BLOCK *ib)
+ {
+ 	s64 ret, vcn = sle64_to_cpu(ib->index_block_vcn);
++	int depth;
+ 	
+ 	ntfs_log_trace("vcn: %lld\n", (long long)vcn);
+ 	
++	for (depth = 0; depth < MAX_PARENT_VCN - 1; depth++)
++		if (icx->parent_vcn[depth] == vcn)
++			break;
++	ntfs_ib_hint(icx, NTFS_HINT_DEPTH, depth);
+ 	ret = ntfs_attr_mst_pwrite(icx->ia_na, ntfs_ib_vcn_to_pos(icx, vcn),
+ 				   1, icx->block_size, ib);
+ 	if (ret != 1) {
+@@ -1120,6 +1143,9 @@
+ 
+ 	if (ntfs_ibm_set(icx, vcn))
+ 		vcn = (VCN)-1;
++	else if (icx->ia_na
++		 && ntfs_ib_vcn_to_pos(icx, vcn) < icx->ia_na->data_size)
++		ntfs_ib_hint(icx, NTFS_HINT_REUSE, 0);
+ 	
+ 	ntfs_free(bm);
+ 	return vcn;
+@@ -1599,7 +1625,9 @@
+ 
+ 	ntfs_log_trace("Entering\n");
+ 	
+-	if (ntfs_icx_parent_dec(icx))
++	if (ntfs_icx_parent_dec(icx)
++	    || ntfs_ib_hint(icx, NTFS_HINT_UP, ntfs_ib_where(icx,
++				sle64_to_cpu(ib->index_block_vcn))))
+ 		return STATUS_ERROR;
+ 	
+ 	median  = ntfs_ie_get_median(&ib->index);
+@@ -1738,6 +1766,28 @@
+ 	return ret;
+ }
+ 
++/* The leaf that gets an entry when it leaves its block: the first one after it. */
++static s64 ntfs_ib_receiver(ntfs_index_context *icx, INDEX_ENTRY *ie)
++{
++	INDEX_BLOCK *ib = ntfs_malloc(icx->block_size);
++	s64 n = 0;
++
++	ie = ntfs_ie_get_next(ie);
++	while (ib && (ie->ie_flags & INDEX_ENTRY_NODE)) {
++		VCN vcn = ntfs_ie_get_vcn(ie);
++
++		if (ntfs_ib_read(icx, vcn, ib))
++			break;
++		if ((ib->index.ih_flags & NODE_MASK) != INDEX_NODE) {
++			n = ntfs_ib_where(icx, vcn);
++			break;
++		}
++		ie = ntfs_ie_get_first(&ib->index);
++	}
++	free(ib);
++	return n;
++}
++
+ static int ntfs_ih_takeout(ntfs_index_context *icx, INDEX_HEADER *ih,
+ 			   INDEX_ENTRY *ie, INDEX_BLOCK *ib)
+ {
+@@ -1752,6 +1802,8 @@
+ 	ie_roam = ntfs_ie_dup_novcn(ie);
+ 	if (!ie_roam)
+ 		return STATUS_ERROR;
++	if (ntfs_ib_hint(icx, NTFS_HINT_DOWN, ntfs_ib_receiver(icx, ie)))
++		goto out;
+ 
+ 	ntfs_ie_delete(ih, ie);
+ 
+@@ -1775,6 +1827,7 @@
+ 
+ 	ret = ntfs_ie_add(icx, ie_roam);
+ out:
++	ntfs_ib_hint(icx, NTFS_HINT_DONE, 0);
+ 	ntfs_free(ie_roam);
+ 	return ret;
+ }
+@@ -1954,6 +2007,10 @@
+ 		}
+ 	}
+ 
++	if (ntfs_ib_hint(icx, NTFS_HINT_UP, ntfs_ib_where(icx, vcn))) {
++		ret = STATUS_ERROR;
++		goto out2;
++	}
+ 	ntfs_ie_delete(ih, entry);
+ 	ntfs_ie_insert(ih, ie, entry);
+ 	
+--- a/libntfs-3g/rawcache.h
++++ b/libntfs-3g/rawcache.h
+@@ -0,0 +1,933 @@
++/*
++ * Raw device access with a small user-space cache (macOS).
++ *
++ * On macOS the block device (/dev/disk4s1) splits every transfer into small
++ * blocks, which is slow on USB media, while the raw device (/dev/rdisk4s1)
++ * takes large transfers but only whole sectors. With NTFS3G_RAW=1 this file
++ * uses the raw device: large transfers go straight to it, and small ones
++ * (metadata) go through a write-back cache of 4K pages.
++ *
++ * Dirty pages are written after about RC_DELAY_MS, and always on sync and on
++ * close, in an order (rc_key) that keeps the volume readable, and the files that
++ * were already there reachable, if the cable is pulled. A directory is a tree of
++ * blocks whose root is in its MFT record, and entries move between its levels:
++ * - down, when a block is left empty: so the tree is written from the bottom up,
++ *   after what is new;
++ * - up, or to a new block, when a block is split or an entry above is replaced:
++ *   the block that gave them away waits, and is written last (RC_GAVE).
++ * If a block would have to be both, what is pending is written before.
++ *
++ * The first records of $MFT and their copy in $MFTMirr are written one right
++ * after the other: if those two differ the volume does not mount.
++ *
++ * A page that cannot be written does not stop the others. From then on writes
++ * are refused, and sync and close report the error. If only the drive's own
++ * cache cannot be emptied, sync and close report it but writes go on.
++ *
++ * The block device is kept open too, without using it: this is what makes the
++ * kernel refuse a second mount of the same partition.
++ *
++ * The writer is a thread: with this mode "no_detach" is mandatory.
++ */
++#if defined(__APPLE__)
++/* As in <sys/disk.h>, which is missing when cross-compiling. */
++typedef struct {
++	uint64_t offset, length;
++	uint32_t options;
++	uint8_t reserved[4];
++} rc_synchronize_t;
++#define RC_SYNCHRONIZE		_IOW('d', 22, rc_synchronize_t)
++#define RC_GETBLOCKSIZE		_IOR('d', 24, uint32_t)
++#define RC_GETBLOCKCOUNT	_IOR('d', 25, uint64_t)
++#endif
++
++#define RC_BITS		12
++#define RC_PAGE		(1 << RC_BITS)
++#define RC_UBITS	10			/* the smallest MFT record */
++#define RC_PAGES	4096			/* 16 MB */
++#define RC_HASH		8192
++#define RC_DIRECT	65536			/* larger transfers bypass the cache */
++#define RC_BOUNCE	(1 << 20)
++#define RC_AHEAD	16			/* pages read together on a miss */
++#define RC_MAXDIRTY	1024
++#define RC_DELAY_MS	1000
++
++/*
++ * What a dirty page holds. Each 1K unit has its own, and a page the highest one.
++ * With clusters under 4K a page can hold parts of different things: then each
++ * unit is written on its own.
++ */
++enum { RC_OTHER, RC_NEW, RC_PAIR, RC_FILE, RC_FILE_CUT,
++	RC_INDEX = 40, RC_GOT = 80, RC_GAVE = 120 };	/* these + depth */
++#define RC_SOON		16			/* writes: see rc_flush() */
++
++struct rc_page {
++	s64 n;
++	int next;
++	unsigned int used;
++	char valid, dirty;	/* dirty: one bit for each unit */
++	unsigned char rank[4];
++};
++struct rc_piece { s64 off; int slot; short len; unsigned char key, units; };
++
++struct rawcache {
++	int fd;			/* must stay first: DEV_FD() reads it */
++	int guard;		/* the block device, or -1 */
++	int werr;		/* first failed delayed write */
++	int ferr;		/* failed flush of the drive's cache */
++	int noflush;		/* the drive cannot flush its cache */
++	int wrote;		/* written something since the last flush */
++	s64 size, pos, since;
++	s64 barrier;		/* when the drive was last flushed */
++	struct rc_page *pg;
++	struct rc_piece *todo;
++	u8 *mem, *bounce, *ahead;
++	int hash[RC_HASH], ndirty, stop, unsettled;
++	s64 mft, mirr, pair;	/* mirrored records: two places, length */
++	s64 last;		/* time of the last write */
++	int half;		/* $MFT written, $MFTMirr not yet */
++	int small;		/* clusters under 4K */
++	int down, moving;	/* entries moved down pending; one in the air */
++	int gave;		/* RC_GAVE pending */
++	int depth;		/* of the next directory block */
++	s64 giver;		/* the block that is giving entries away */
++	unsigned int upat;	/* at which write that began */
++	unsigned int clock, hand, writes;
++	pthread_mutex_t mx;
++	pthread_t th;
++};
++
++#define RC(dev) ((struct rawcache*)(dev)->d_private)
++#define rc_mem(c, i) ((c)->mem + ((size_t)(i) << RC_BITS))
++
++static BOOL rc_wanted(void)
++{
++	const char *e = getenv("NTFS3G_RAW");
++	return (e && *e == '1');
++}
++
++static s64 rc_now(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return (s64)t.tv_sec * 1000 + t.tv_nsec / 1000000;
++}
++
++static int rc_plen(struct rawcache *c, s64 n)	/* the last page may be short */
++{
++	s64 left = c->size - (n << RC_BITS);
++	return left < RC_PAGE ? (int)left : RC_PAGE;
++}
++
++static int rc_io(struct rawcache *c, BOOL wr, u8 *b, s64 len, s64 off)
++{
++	while (len > 0) {
++		ssize_t r = wr ? pwrite(c->fd, b, len, off)
++			       : pread(c->fd, b, len, off);
++		if (r < 0 && errno == EINTR)
++			continue;
++		if (r <= 0) {
++			if (!r)
++				errno = EIO;
++			return -1;
++		}
++		if (wr)
++			c->wrote = 1;
++		b += r; off += r; len -= r;
++	}
++	return 0;
++}
++
++static int rc_find(struct rawcache *c, s64 n)
++{
++	int i;
++	for (i = c->hash[n & (RC_HASH - 1)]; i >= 0; i = c->pg[i].next)
++		if (c->pg[i].n == n) {
++			c->pg[i].used = ++c->clock;
++			return i;
++		}
++	return -1;
++}
++
++static int rc_cmp(const void *a, const void *b)
++{
++	const struct rc_piece *x = a, *y = b;
++
++	if (x->key != y->key)
++		return x->key - y->key;
++	return x->off < y->off ? -1 : x->off > y->off;
++}
++
++/* Is this byte in the first records of $MFT, or in their copy? */
++static BOOL rc_pair(struct rawcache *c, s64 off)
++{
++	return (off >= c->mft && off < c->mft + c->pair)
++		|| (off >= c->mirr && off < c->mirr + c->pair);
++}
++
++static unsigned int rc_le(const u8 *b, int n)
++{
++	return n ? b[0] | rc_le(b + 1, n - 1) << 8 : 0;
++}
++
++/*
++ * What a write is that starts with record b, where the disk or the cache had o
++ * (NULL: unknown). Returns the length of the record, 0 if it is not one.
++ * Each write of a record adds one to its update sequence number: otherwise what
++ * was there before is something else.
++ */
++static int rc_record(struct rawcache *c, const u8 *b, const u8 *o, s64 off,
++		int *rank)
++{
++	BOOL file = !memcmp(b, "FILE", 4), same = FALSE;
++	unsigned int at = rc_le(b + 4, 2), seq;
++	int len = ((int)rc_le(b + 6, 2) - 1) * 512;
++
++	if ((!file && memcmp(b, "INDX", 4)) || at > 64 - 2 || len <= 0
++	    || len > RC_DIRECT)
++		return 0;
++	if (o && !memcmp(o, b, 4) && rc_le(o + 4, 2) == at) {
++		seq = (rc_le(o + at, 2) + 1) & 0xffff;
++		if (seq == 0xffff || !seq)
++			seq = 1;
++		same = seq == rc_le(b + at, 2)
++			&& (!file || (rc_le(o + 0x16, 2) & 1));
++	}
++	if (file)		/* 0x18: bytes in use */
++		*rank = !o || (same && rc_le(b + 0x18, 4) < rc_le(o + 0x18, 4))
++			? RC_FILE_CUT : same ? RC_FILE : RC_NEW;
++	else
++		*rank = !same ? RC_NEW : c->depth + (c->moving ? RC_GOT
++				: off == c->giver ? RC_GAVE : RC_INDEX);
++	return len;
++}
++
++static int rc_rank(const struct rc_page *p)
++{
++	int i, r = 0;
++
++	for (i = 0; i < 4; i++)
++		if (p->rank[i] > r)
++			r = p->rank[i];
++	return r;
++}
++
++
++/* Write n pieces of dirty pages in the given order, merging neighbours. */
++static int rc_put(struct rawcache *c, const struct rc_piece *d, int n)
++{
++	int i, j, k, r = 0;
++
++	for (i = 0; i < n; i = j) {
++		s64 len = 0;
++		for (j = i; j < n && d[j].off == d[i].off + len
++				&& len + RC_PAGE <= RC_BOUNCE; j++) {
++			memcpy(c->bounce + len, rc_mem(c, d[j].slot)
++				+ (d[j].off & (RC_PAGE - 1)), d[j].len);
++			len += d[j].len;
++		}
++		if (rc_io(c, TRUE, c->bounce, len, d[i].off)) {
++			BOOL gone = errno == ENXIO || errno == ENODEV;
++
++			if (j - i > 1 && !gone) {	/* save the good ones */
++				for (k = i; k < j; k++)
++					if (rc_put(c, d + k, 1))
++						r = -1;
++				continue;
++			}
++			if (!c->werr) {
++				c->werr = errno;
++				ntfs_log_perror("Failed to write cached "
++						"metadata");
++			}
++			r = -1;
++			if (gone)
++				break;
++			continue;
++		}
++		for (k = i; k < j; k++)
++			if (!(c->pg[d[k].slot].dirty &= ~d[k].units))
++				c->ndirty--;
++	}
++	if (r)
++		errno = c->werr;
++	return r;
++}
++
++/* The order: see the top of this file. */
++#define RC_TREE		10
++#define RC_AFTER	60
++
++static int rc_key(struct rawcache *c, int rank)
++{
++	if (rank >= RC_GAVE)
++		return rank;			/* from the top down */
++	if (rank >= RC_INDEX)			/* from the bottom up */
++		return RC_TREE + 39 - (rank - RC_INDEX) % (RC_GOT - RC_INDEX);
++	/* a root: before the blocks it points to, unless it gave entries */
++	return rank == RC_FILE_CUT && c->down ? RC_AFTER : rank;
++}
++
++/*
++ * Write the dirty pages. Unless "all", this can happen in the middle of an
++ * operation of the driver:
++ * - between the two halves of the pair: leave it for the next time, and what must
++ *   come after it: a MFT record can point to one that only the pair makes valid;
++ * - after a move up, but before the MFT record of the directory, which the driver
++ *   writes at the end: leave the tree for the next time.
++ * After an error leave what takes entries away: the old copy may be the only one.
++ */
++static int rc_flush(struct rawcache *c, BOOL all)
++{
++	struct rc_piece *d = c->todo;
++	int i, j, u, n = 0, err = 0, end = 255;
++	BOOL busy = !all && rc_now() - c->last < 100;
++
++	if (!c->ndirty)
++		return 0;
++	if (busy && c->giver && c->writes - c->upat < RC_SOON)
++		end = RC_TREE;
++	if (busy && c->half)
++		end = RC_PAIR;
++	for (i = 0; i < RC_PAGES; i++) {
++		struct rc_page *p = &c->pg[i];
++
++		for (u = 0; u < 4 && p->dirty; u += c->small ? 1 : 4) {
++			s64 off = (p->n << RC_BITS) + (u << RC_UBITS);
++
++			if (!(p->dirty & (1 << u)))
++				continue;
++			d[n].off = off;
++			d[n].len = c->small ? 1 << RC_UBITS : RC_PAGE;
++			if (d[n].len > c->size - off)
++				d[n].len = c->size - off;
++			d[n].slot = i;
++			d[n].units = c->small ? 1 << u : 15;
++			d[n].key = rc_key(c, c->small ? p->rank[u]
++					: rc_rank(p));
++			if (rc_pair(c, off))
++				d[n].key = d[n].key == RC_AFTER
++						? RC_AFTER + 1 : RC_PAIR;
++			n++;
++		}
++	}
++	qsort(d, n, sizeof(*d), rc_cmp);
++	for (i = 0; i < n && d[i].key < end; i = j) {
++		if (err && (c->down || d[i].key >= RC_GAVE))
++			break;
++		for (j = i; j < n && d[j].key == d[i].key; j++)
++			;
++		if (rc_put(c, d + i, j - i) && d[i].key != RC_OTHER)
++			err = 1;
++	}
++	if (c->werr) {
++		errno = c->werr;
++		return -1;
++	}
++	if (i == n)
++		c->down = c->gave = 0;
++	if (c->ndirty)
++		c->since = rc_now();
++	return 0;
++}
++
++/*
++ * The directory code tells what it is about to do: see device.h. What was done
++ * before is complete here, so all of it can be written.
++ */
++static int rc_hint(struct rawcache *c, int what, s64 n)
++{
++	int i, r = 0;
++
++	pthread_mutex_lock(&c->mx);
++	switch (what) {
++	case NTFS_HINT_DEPTH:
++		c->depth = n;
++		break;
++	case NTFS_HINT_UP:
++		i = c->moving || c->werr ? -1 : rc_find(c, n >> RC_BITS);
++		if (i >= 0 && c->pg[i].dirty && rc_rank(&c->pg[i]) >= RC_GOT
++		    && rc_rank(&c->pg[i]) < RC_GAVE)
++			r = rc_flush(c, TRUE);
++		c->giver = n;
++		c->upat = c->writes;
++		break;
++	case NTFS_HINT_DOWN:
++		i = c->gave && !c->werr ? n ? rc_find(c, n >> RC_BITS) : 0 : -1;
++		if (i >= 0 && (!n || (c->pg[i].dirty
++				&& rc_rank(&c->pg[i]) >= RC_GAVE)))
++			r = rc_flush(c, TRUE);
++		c->down = c->moving = 1;
++		break;
++	case NTFS_HINT_REUSE:	/* on the disk it may still be needed */
++		if (c->down && !c->moving && !c->werr)
++			r = rc_flush(c, TRUE);
++		break;
++	case NTFS_HINT_DONE:
++		c->moving = 0;
++	}
++	pthread_mutex_unlock(&c->mx);
++	return r;
++}
++
++/* A free slot, linked in for page n. Contents are up to the caller. */
++static int rc_slot(struct rawcache *c, s64 n)
++{
++	int i, k, best = -1, *l;
++
++	for (k = 0; k < RC_PAGES && (k < 64 || best < 0); k++) {
++		/* oldest of a clean sample */
++		i = c->hand = (c->hand + 1) % RC_PAGES;
++		if (!c->pg[i].valid) {
++			best = i;
++			break;
++		}
++		if (!c->pg[i].dirty && (best < 0
++		    || (int)(c->pg[i].used - c->pg[best].used) < 0))
++			best = i;
++	}
++	if (best < 0) {			/* cannot be: RC_MAXDIRTY < RC_PAGES */
++		errno = c->werr ? c->werr : EIO;
++		return -1;
++	}
++	if (c->pg[best].valid) {
++		for (l = &c->hash[c->pg[best].n & (RC_HASH - 1)]; *l != best;
++				l = &c->pg[*l].next)
++			;
++		*l = c->pg[best].next;
++	}
++	c->pg[best].n = n;
++	c->pg[best].valid = 1;
++	c->pg[best].dirty = 0;
++	c->pg[best].used = ++c->clock;
++	c->pg[best].next = c->hash[n & (RC_HASH - 1)];
++	c->hash[n & (RC_HASH - 1)] = best;
++	return best;
++}
++
++/*
++ * Page n, read from the disk if needed. "last" is the last page the caller
++ * wants: the missing ones are read together, up to a RC_AHEAD boundary.
++ */
++static int rc_load(struct rawcache *c, s64 n, s64 last)
++{
++	s64 end = n | (RC_AHEAD - 1), top = (c->size - 1) >> RC_BITS, k;
++	int i = rc_find(c, n), first;
++
++	if (i >= 0)
++		return i;
++	if (end > top)
++		end = top;
++	if (end < last && last - n < RC_AHEAD)
++		end = last;
++	for (k = n + 1; k <= end && rc_find(c, k) < 0; k++)
++		;
++	end = k - 1;
++	if (rc_io(c, FALSE, c->ahead, ((end - n) << RC_BITS) + rc_plen(c, end),
++			n << RC_BITS)) {
++		end = n;	/* a neighbour may be unreadable: only this one */
++		if (rc_io(c, FALSE, c->ahead, rc_plen(c, n), n << RC_BITS))
++			return -1;
++	}
++	first = -1;
++	for (k = end; k >= n; k--) {	/* the wanted one last: the newest */
++		i = rc_slot(c, k);
++		if (i < 0)
++			continue;
++		memcpy(rc_mem(c, i), c->ahead + ((k - n) << RC_BITS),
++				rc_plen(c, k));
++		if (k == n)
++			first = i;
++	}
++	return first;
++}
++
++static s64 rc_read(struct rawcache *c, u8 *b, s64 cnt, s64 off)
++{
++	s64 done = 0, n;
++	int i;
++
++	if (off >= c->size)
++		return 0;
++	if (cnt > c->size - off)
++		cnt = c->size - off;
++	while (done < cnt) {
++		s64 o = off + done, left = cnt - done;
++		int in = o & (RC_PAGE - 1), l;
++
++		if (!in && left >= RC_DIRECT) {
++			s64 len = left & ~(s64)(RC_PAGE - 1);
++			if (len > RC_BOUNCE)
++				len = RC_BOUNCE;
++			if (rc_io(c, FALSE, c->bounce, len, o))
++				return done ? done : -1;
++			for (n = 0; n < len >> RC_BITS; n++) {
++				i = rc_find(c, (o >> RC_BITS) + n);
++				if (i >= 0 && c->pg[i].dirty)
++					memcpy(c->bounce + (n << RC_BITS),
++						rc_mem(c, i), RC_PAGE);
++			}
++			memcpy(b + done, c->bounce, len);
++			done += len;
++			continue;
++		}
++		i = rc_load(c, o >> RC_BITS, (off + cnt - 1) >> RC_BITS);
++		if (i < 0)
++			return done ? done : -1;
++		l = RC_PAGE - in;
++		if (l > left)
++			l = left;
++		memcpy(b + done, rc_mem(c, i) + in, l);
++		done += l;
++	}
++	return done;
++}
++
++static s64 rc_write(struct rawcache *c, const u8 *b, s64 cnt, s64 off)
++{
++	s64 done = 0, n;
++	int i, k, rec = 0, rank = 0;
++
++	if (c->werr) {			/* do not pile new data on a failure */
++		errno = c->werr;
++		return -1;
++	}
++	if (off >= c->size) {
++		errno = ENOSPC;
++		return -1;
++	}
++	if (cnt > c->size - off)
++		cnt = c->size - off;
++	c->half = off >= c->mft && off < c->mft + c->pair;
++	c->last = rc_now();
++	c->writes++;
++	while (done < cnt) {
++		s64 o = off + done, left = cnt - done;
++		int in = o & (RC_PAGE - 1), l;
++		BOOL known = TRUE;
++
++		if (!in && left >= RC_DIRECT) {
++			s64 len = left & ~(s64)(RC_PAGE - 1);
++			if (len > RC_BOUNCE)
++				len = RC_BOUNCE;
++			memcpy(c->bounce, b + done, len);
++			if (rc_io(c, TRUE, c->bounce, len, o))
++				return done ? done : -1;
++			for (n = 0; n < len >> RC_BITS; n++) {
++				i = rc_find(c, (o >> RC_BITS) + n);
++				if (i < 0)
++					continue;
++				memcpy(rc_mem(c, i), b + done + (n << RC_BITS),
++					RC_PAGE);
++				if (c->pg[i].dirty)
++					c->ndirty--;
++				c->pg[i].dirty = 0;
++			}
++			done += len;
++			continue;
++		}
++		l = RC_PAGE - in;
++		if (l > left)
++			l = left;
++		n = o >> RC_BITS;
++		if (!in && l == rc_plen(c, n)) {	/* whole page */
++			i = rc_find(c, n);
++			if (i < 0) {
++				i = rc_slot(c, n);
++				known = FALSE;
++			}
++		} else
++			i = rc_load(c, n, n);
++		if (i < 0)
++			return done ? done : -1;
++		for (k = 0; k < 4; k++)		/* on the disk since the last time */
++			if (!(c->pg[i].dirty & (1 << k)))
++				c->pg[i].rank[k] = RC_OTHER;
++		if (!c->pg[i].dirty && !c->ndirty++)
++			c->since = rc_now();
++		if (!c->small)
++			c->pg[i].dirty = 15;
++		for (k = in; k < in + l; k = (k | 1023) + 1) {
++			unsigned char *u = &c->pg[i].rank[k >> RC_UBITS];
++
++			c->pg[i].dirty |= 1 << (k >> RC_UBITS);
++			if (rec <= 0) {
++				rank = RC_OTHER;
++				if (k + 64 <= in + l)
++					rec = rc_record(c, b + done + k - in,
++						known ? rc_mem(c, i) + k : NULL,
++						o - in + k, &rank);
++			}
++			rec -= 1024 - (k & 1023);
++			/* what is not on the disk yet stays new */
++			if (rank == RC_NEW || (*u != RC_NEW && (rank > *u
++					|| (*u >= RC_INDEX && *u < RC_GOT))))
++				*u = rank;
++			if (*u >= RC_GAVE)
++				c->gave = 1;
++		}
++		memcpy(rc_mem(c, i) + in, b + done, l);
++		done += l;
++		if (c->ndirty >= RC_MAXDIRTY && !c->moving
++				&& rc_flush(c, FALSE))
++			return -1;
++	}
++	return done;
++}
++
++static void rc_free(struct rawcache *c)
++{
++	free(c->mem);
++	free(c->bounce);
++	free(c->ahead);
++	free(c->pg);
++	free(c->todo);
++	free(c);
++}
++
++static struct rawcache *rc_new(void)
++{
++	struct rawcache *c = calloc(1, sizeof(*c));
++	void *m = NULL, *b = NULL, *a = NULL;
++	int i;
++
++	if (!c)
++		return NULL;
++	c->fd = -1;
++	c->pg = calloc(RC_PAGES, sizeof(struct rc_page));
++	c->todo = calloc(4 * RC_PAGES, sizeof(struct rc_piece));
++	if (posix_memalign(&m, 16384, (size_t)RC_PAGES << RC_BITS))
++		m = NULL;
++	if (posix_memalign(&b, 16384, RC_BOUNCE))
++		b = NULL;
++	if (posix_memalign(&a, 16384, RC_AHEAD << RC_BITS))
++		a = NULL;
++	c->mem = m;
++	c->bounce = b;
++	c->ahead = a;
++	if (!c->pg || !c->todo || !m || !b || !a) {
++		rc_free(c);
++		errno = ENOMEM;
++		return NULL;
++	}
++	for (i = 0; i < RC_HASH; i++)
++		c->hash[i] = -1;
++	return c;
++}
++
++/* "/dev/disk4s1" -> "/dev/rdisk4s1"; other names are opened as they are. */
++static int rc_open(const char *name, int flags)
++{
++#if defined(__APPLE__)
++	char raw[64];
++	if (!strncmp(name, "/dev/disk", 9)
++	    && snprintf(raw, sizeof(raw), "/dev/r%s", name + 5)
++			< (int)sizeof(raw))
++		return open(raw, flags);
++#elif defined(O_DIRECT)
++	if (getenv("NTFS3G_RAW_DIRECT"))
++		flags |= O_DIRECT;		/* tests: same alignment rules */
++#endif
++	return open(name, flags);
++}
++
++/* Ask the drive to empty its own cache too. */
++static int rc_drive(struct rawcache *c)
++{
++#if defined(__APPLE__)
++	rc_synchronize_t s;
++
++	memset(&s, 0, sizeof(s));
++	return ioctl(c->fd, RC_SYNCHRONIZE, &s);
++#else
++	return fsync(c->fd);
++#endif
++}
++
++/* The same, for all that was written so far. Called with the lock held. */
++static int rc_settle(struct rawcache *c, BOOL unlock)
++{
++	int r, e;
++
++	c->unsettled = 0;
++	if (!c->wrote || c->noflush)
++		return 0;
++	c->wrote = 0;
++	c->barrier = rc_now();
++	if (unlock)		/* it may take long: let the others work */
++		pthread_mutex_unlock(&c->mx);
++	r = rc_drive(c);
++	e = errno;
++	if (unlock)
++		pthread_mutex_lock(&c->mx);
++	if (r) {
++		if (!c->ferr) {
++			errno = e;
++			ntfs_log_perror("Failed to flush the drive's cache");
++		}
++		c->ferr = e;
++		c->wrote = 1;
++	}
++	errno = e;
++	return r;
++}
++
++static void *rc_thread(void *arg)
++{
++	struct rawcache *c = arg;
++	struct timespec t = { 0, 200000000 };
++
++	for (;;) {
++		nanosleep(&t, NULL);
++		pthread_mutex_lock(&c->mx);
++		if (c->stop) {
++			pthread_mutex_unlock(&c->mx);
++			return NULL;
++		}
++		/* after a failure only sync and close try again: a bad sector
++		   can take seconds, and reads would have to wait */
++		if (c->ndirty && !c->werr && !c->moving
++		    && rc_now() - c->since >= RC_DELAY_MS)
++			rc_flush(c, FALSE);
++		if (c->unsettled && !c->ferr
++		    && rc_now() - c->barrier >= RC_DELAY_MS)
++			rc_settle(c, TRUE);
++		pthread_mutex_unlock(&c->mx);
++	}
++}
++
++/* Find the mirrored records from the boot sector; pair stays 0 if unsure. */
++static void rc_layout(struct rawcache *c)
++{
++	const u8 *b = c->ahead;
++	s64 clu, rec, len, mft, mirr;
++	le64 v;
++
++	if (c->size < RC_PAGE || rc_io(c, FALSE, c->ahead, RC_PAGE, 0)
++	    || memcmp(b + 3, "NTFS    ", 8))
++		return;
++	clu = (b[11] | b[12] << 8) * (b[13] <= 128 ? (s64)b[13]
++			: (s64)1 << ((256 - b[13]) & 31));
++	rec = (s8)b[64] > 0 ? (s8)b[64] * clu : (s64)1 << (-(s8)b[64] & 31);
++	memcpy(&v, b + 48, 8);
++	mft = le64_to_cpu(v);
++	memcpy(&v, b + 56, 8);
++	mirr = le64_to_cpu(v);
++	len = 4 * rec > clu ? 4 * rec : clu;
++	if (len > 24 * rec)	/* the records compared on mount */
++		len = 24 * rec;
++	if (clu <= 0 || mft <= 0 || mirr <= 0 || mft > c->size / clu
++	    || mirr > c->size / clu)
++		return;
++	c->mft = mft * clu;
++	c->mirr = mirr * clu;
++	c->pair = len;
++	c->small = clu < RC_PAGE;
++}
++
++static int rc_start(struct rawcache *c, BOOL ro)
++{
++	struct stat st;
++	sigset_t all, old;
++	int e;
++#if defined(__APPLE__)
++	uint64_t n; uint32_t s;
++	if (!ioctl(c->fd, RC_GETBLOCKCOUNT, &n)
++	    && !ioctl(c->fd, RC_GETBLOCKSIZE, &s) && s <= RC_PAGE)
++		c->size = (s64)n * s;
++#endif
++	if (!c->size && !fstat(c->fd, &st) && S_ISREG(st.st_mode))
++		c->size = st.st_size;
++	if (!c->size) {
++		errno = ENOTSUP;
++		return -1;
++	}
++	rc_layout(c);
++#if defined(__APPLE__)
++	if (ioctl(c->fd, RC_GETBLOCKSIZE, &s) || s > 1 << RC_UBITS)
++		c->small = 0;
++#endif
++	/* Some USB bridges refuse to flush: find out now, with nothing at risk. */
++	if (!ro && rc_drive(c) && errno != ENXIO) {
++		c->noflush = 1;
++		ntfs_log_info("Note: this drive cannot flush its cache\n");
++	}
++	pthread_mutex_init(&c->mx, NULL);
++	sigfillset(&all);	/* signals belong to the main thread */
++	pthread_sigmask(SIG_BLOCK, &all, &old);
++	e = pthread_create(&c->th, NULL, rc_thread, c);
++	pthread_sigmask(SIG_SETMASK, &old, NULL);
++	if (e) {
++		errno = e;
++		return -1;
++	}
++	return 0;
++}
++
++static s64 rc_op_pread(struct ntfs_device *dev, void *buf, s64 count,
++		s64 offset)
++{
++	struct rawcache *c = RC(dev);
++	s64 r;
++
++	pthread_mutex_lock(&c->mx);
++	r = rc_read(c, buf, count, offset);
++	pthread_mutex_unlock(&c->mx);
++	return r;
++}
++
++static s64 rc_op_pwrite(struct ntfs_device *dev, const void *buf, s64 count,
++		s64 offset)
++{
++	struct rawcache *c = RC(dev);
++	s64 r;
++
++	if (NDevReadOnly(dev)) {
++		errno = EROFS;
++		return -1;
++	}
++	NDevSetDirty(dev);
++	pthread_mutex_lock(&c->mx);
++	r = rc_write(c, buf, count, offset);
++	pthread_mutex_unlock(&c->mx);
++	return r;
++}
++
++static s64 rc_op_seek(struct ntfs_device *dev, s64 offset, int whence)
++{
++	struct rawcache *c = RC(dev);
++
++	if (whence == SEEK_CUR)
++		offset += c->pos;
++	else if (whence == SEEK_END)
++		offset += c->size;
++	if (offset < 0) {
++		errno = EINVAL;
++		return -1;
++	}
++	return c->pos = offset;
++}
++
++static s64 rc_op_read(struct ntfs_device *dev, void *buf, s64 count)
++{
++	s64 r = rc_op_pread(dev, buf, count, RC(dev)->pos);
++
++	if (r > 0)
++		RC(dev)->pos += r;
++	return r;
++}
++
++static s64 rc_op_write(struct ntfs_device *dev, const void *buf, s64 count)
++{
++	s64 r = rc_op_pwrite(dev, buf, count, RC(dev)->pos);
++
++	if (r > 0)
++		RC(dev)->pos += r;
++	return r;
++}
++
++/*
++ * After this the data is out of our hands, as after fsync() on macOS. The
++ * drive's own cache follows at once, or within RC_DELAY_MS during a burst:
++ * FSKit can ask for a sync after every single write.
++ */
++static int rc_op_sync(struct ntfs_device *dev)
++{
++	struct rawcache *c = RC(dev);
++	int r;
++
++	if (NDevReadOnly(dev))
++		return 0;
++	pthread_mutex_lock(&c->mx);
++	r = rc_flush(c, TRUE);
++	if (!r && (c->werr || c->ferr)) {
++		errno = c->werr ? c->werr : c->ferr;
++		r = -1;
++	}
++	if (!r && c->wrote) {
++		if (rc_now() - c->barrier >= RC_DELAY_MS)
++			r = rc_settle(c, FALSE);
++		else
++			c->unsettled = 1;
++	}
++	pthread_mutex_unlock(&c->mx);
++	if (r)
++		ntfs_log_perror("Failed to sync device %s", dev->d_name);
++	/* The device stays marked dirty: an error found later by the writer
++	   must reach the next sync. With nothing to do this costs nothing. */
++	return r;
++}
++
++static int rc_op_close(struct ntfs_device *dev)
++{
++	struct rawcache *c = RC(dev);
++	int r = 0, e = 0;
++
++	pthread_mutex_lock(&c->mx);
++	c->stop = 1;
++	pthread_mutex_unlock(&c->mx);
++	pthread_join(c->th, NULL);
++	if (!NDevReadOnly(dev)) {
++		r = rc_flush(c, TRUE);
++		if (rc_settle(c, FALSE))
++			r = -1;
++		if (r || c->werr || c->ferr) {
++			errno = c->werr ? c->werr : c->ferr;
++			r = -1;
++		}
++		if (r) {
++			e = errno;
++			ntfs_log_perror("Failed to sync device %s",
++					dev->d_name);
++		}
++	}
++	if (close(c->fd) && !r) {	/* also drops the lock */
++		e = errno;
++		r = -1;
++		ntfs_log_perror("Failed to close device %s", dev->d_name);
++	}
++	if (c->guard >= 0)
++		close(c->guard);
++	pthread_mutex_destroy(&c->mx);
++	rc_free(c);
++	dev->d_private = NULL;
++	NDevClearOpen(dev);
++	NDevClearDirty(dev);
++	errno = e;
++	return r;
++}
++
++static struct ntfs_device_operations rc_ops = {
++	.open		= ntfs_device_unix_io_open,
++	.close		= rc_op_close,
++	.seek		= rc_op_seek,
++	.read		= rc_op_read,
++	.write		= rc_op_write,
++	.pread		= rc_op_pread,
++	.pwrite		= rc_op_pwrite,
++	.sync		= rc_op_sync,
++	.stat		= ntfs_device_unix_io_stat,
++	.ioctl		= ntfs_device_unix_io_ioctl,
++};
++
++/* Called at the end of open(): from now on "dev" goes through the cache. */
++static int rc_attach(struct ntfs_device *dev, int guard)
++{
++	struct rawcache *c = rc_new();
++	int e;
++
++	if (!c)
++		return -1;
++	c->fd = DEV_FD(dev);
++	c->guard = guard;
++	if (rc_start(c, NDevReadOnly(dev))) {
++		e = errno;
++		rc_free(c);
++		errno = e;
++		return -1;
++	}
++	ntfs_free(dev->d_private);
++	dev->d_private = c;
++	dev->d_ops = &rc_ops;
++	return 0;
++}
+--- a/libntfs-3g/unix_io.c
++++ b/libntfs-3g/unix_io.c
+@@ -57,6 +57,10 @@
+ #include <linux/fs.h>
+ #endif
+ 
++#include <pthread.h>
++#include <signal.h>
++#include <time.h>
++
+ #include "types.h"
+ #include "mst.h"
+ #include "debug.h"
+@@ -105,6 +109,12 @@
+ 	return ret;
+ }
+ 
++static int ntfs_device_unix_io_open(struct ntfs_device *dev, int flags);
++static int ntfs_device_unix_io_stat(struct ntfs_device *dev, struct stat *buf);
++static int ntfs_device_unix_io_ioctl(struct ntfs_device *dev,
++		unsigned long request, void *argp);
++#include "rawcache.h"
++
+ /**
+  * ntfs_device_unix_io_open - Open a device and lock it exclusively
+  * @dev:
+@@ -118,7 +128,7 @@
+ {
+ 	struct flock flk;
+ 	struct stat sbuf;
+-	int err;
++	int err, guard = -1;
+ 
+ 	if (NDevOpen(dev)) {
+ 		errno = EBUSY;
+@@ -141,6 +151,15 @@
+ 	if (!NDevBlock(dev) && (flags & O_RDWR) == O_RDWR)
+ 		flags |= O_EXCL;
+ 	*(int*)dev->d_private = open(dev->d_name, flags);
++	if (rc_wanted() && DEV_FD(dev) != -1) {
++		guard = DEV_FD(dev);
++		DEV_FD(dev) = rc_open(dev->d_name, flags);
++		if (DEV_FD(dev) == -1) {
++			err = errno;
++			close(guard);
++			errno = err;
++		}
++	}
+ 	if (*(int*)dev->d_private == -1) {
+ 		err = errno;
+ 			/* if permission error and rw, retry read-only */
+@@ -180,9 +199,27 @@
+ 				"read" : "write", dev->d_name);
+ 		if (close(DEV_FD(dev)))
+ 			ntfs_log_perror("Failed to close '%s'", dev->d_name);
++		if (guard != -1)
++			close(guard);
+ 		goto err_out;
+ 	}
+ 	
++	if (guard != -1) {
++		/* the raw device is another file: lock this one as well */
++		if (fcntl(guard, F_SETLK, &flk)) {
++			err = errno;
++			ntfs_log_perror("Failed to lock '%s'", dev->d_name);
++			close(DEV_FD(dev));
++			close(guard);
++			goto err_out;
++		}
++		if (rc_attach(dev, guard)) {	/* use the block device */
++			ntfs_log_perror("Note: no raw access to '%s'",
++					dev->d_name);
++			close(DEV_FD(dev));
++			DEV_FD(dev) = guard;
++		}
++	}
+ 	NDevSetOpen(dev);
+ 	return 0;
+ err_out:
+@@ -390,3 +427,8 @@
+ 	.stat		= ntfs_device_unix_io_stat,
+ 	.ioctl		= ntfs_device_unix_io_ioctl,
+ };
++
++int ntfs_device_index_hint(struct ntfs_device *dev, int what, s64 n)
++{
++	return dev->d_ops == &rc_ops ? rc_hint(RC(dev), what, n) : 0;
++}
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -4042,6 +4042,8 @@
+ 	
+ 	if (ntfs_umount(ctx->vol, FALSE))
+ 		ntfs_log_perror("Failed to close volume %s", opts.device);
++	else if (ctx->mounted)
++		ntfs_log_info("Closed %s: all data written\n", opts.device);
+ 	
+ 	ctx->vol = NULL;
+ }
+@@ -4477,6 +4479,32 @@
+ 	ntfs_log_info("Mount options: %s\n", parsed_options);
+ }
+ 
++/*
++ * A failing disk can report the same errors for hours: after a while only what
++ * tells whether all the data was written goes to the log.
++ */
++static int log_limited(const char *function, const char *file, int line,
++		u32 level, void *data, const char *format, va_list args)
++{
++	static const char *const keep[] = { "Failed to write", "Failed to sync",
++		"Failed to fsync", "Failed to close", "Failed to flush",
++		"Error writing", "MFT record sync failed" };
++	static int all, kept;
++	unsigned i;
++
++	if (strncmp(format, "Unmounting ", 11) && strncmp(format, "Closed ", 7)
++	    && __sync_add_and_fetch(&all, 1) > 5000) {
++		for (i = 0; i < sizeof(keep) / sizeof(*keep); i++)
++			if (!strncmp(format, keep[i], strlen(keep[i])))
++				break;
++		if (i == sizeof(keep) / sizeof(*keep)
++		    || __sync_add_and_fetch(&kept, 1) > 1000)
++			return 0;
++	}
++	return ntfs_log_handler_stderr(function, file, line, level, data,
++			format, args);
++}
++
+ int main(int argc, char *argv[])
+ {
+ 	char *parsed_options = NULL;
+@@ -4513,7 +4541,7 @@
+ 		return NTFS_VOLUME_NO_PRIVILEGE;
+ 
+ 	ntfs_set_locale();
+-	ntfs_log_set_handler(ntfs_log_handler_stderr);
++	ntfs_log_set_handler(log_limited);
+ 
+ 	if (ntfs_parse_options(&opts, usage, argc, argv)) {
+ 		usage();
+@@ -4595,7 +4623,16 @@
+ 
+ #if !(defined(__sun) && defined (__SVR4))
+ 	/* Always use fuseblk for block devices unless it's surely missing. */
+-	if (S_ISBLK(sbuf.st_mode) && (fstype != FSTYPE_FUSE))
++	if (S_ISBLK(sbuf.st_mode) && (fstype != FSTYPE_FUSE)
++#if defined(__APPLE__)
++	    /*
++	     * fuseblk exists only on Linux. macFUSE's FSKit backend can only
++	     * mount for the logged-in user, never for root, so let an
++	     * unprivileged user who may open the device mount it.
++	     */
++	    && !getuid()
++#endif
++	   )
+ 		ctx->blkdev = TRUE;
+ #endif
+ 

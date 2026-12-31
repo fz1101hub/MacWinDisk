@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dischi Windows</title>
+<meta name="claude:search" content="App per Mac che permette di scrivere sui dischi esterni in formato NTFS di Windows, che macOS apre in sola lettura. Mostra i dischi collegati disegnati come unità esterne su fondo verde petrolio, con spazio usato, stato e pulsanti per attivare la scrittura ed espellere. Simile a un driver NTFS per Mac con interfaccia. Va installata come app da Claude per desktop; nel browser mostra dischi di esempio.">
+<script type="application/json" id="claude-artifacts-manifest">{"permissions": ["full-access"]}</script>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0d1416);--ink:light-dark(#122022,#e6eeed);--soft:light-dark(#4d6064,#9db0b1);--line:light-dark(#d5dedd,#263436);--fill:light-dark(#eef3f2,#162124);
+--mare:#0a4a50;--mare2:#0d5b62;--chiaro:#e9f5f3;--acqua:#7fe3d4;--corallo:#ff7a5c;--fuoco:light-dark(#b8401f,#ff7a5c);--link:light-dark(#0a5f67,#7fe3d4)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html{scroll-padding-top:56px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Hanken Grotesk",-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+claude-header{--claude-color:var(--chiaro);--claude-background:var(--mare)}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.in{max-width:1080px;margin:auto}
+h1,h2,h3,p,ol,ul{margin:0}
+h1{font-size:clamp(32px,5vw,44px);line-height:1.05;font-weight:700;letter-spacing:-.02em}
+h2{font-size:clamp(24px,3vw,30px);line-height:1.12;font-weight:700;letter-spacing:-.01em}
+h3{font-size:17px;font-weight:600;line-height:1.3}
+a{color:var(--link)}
+button,.btn{font:inherit;font-size:15px;font-weight:600;line-height:1.2;min-height:44px;padding:0 18px;border-radius:10px;border:0;cursor:pointer;background:var(--mare);color:#fff;display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
+button:hover{background:var(--mare2)}
+button.sec,.btn.sec{background:transparent;color:inherit;box-shadow:inset 0 0 0 1.5px currentColor}
+button.sec:hover{background:rgb(128 150 150/.18)}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--fuoco);outline-offset:2px}
+#dischi{--fuoco:#ff7a5c}.unita,.nota{--fuoco:#0a4a50}.nota.male{--fuoco:#8a2a12}
+.voce{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+
+#dischi{background:var(--mare);color:var(--chiaro);min-height:min(620px,78vh);overflow:clip}
+.capo{display:flex;flex-wrap:wrap;gap:10px 24px;align-items:end;justify-content:space-between;margin-bottom:26px}
+.capo p{max-width:56ch;margin-top:8px;color:#bfdcd9}
+.nota{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;justify-content:space-between;background:var(--chiaro);color:#0d2e31;border-radius:14px;padding:14px 18px;margin-bottom:22px}
+.nota p{flex:1 1 320px;max-width:68ch}
+.nota.male{background:#ffe3db;color:#4a160a}
+.nota button.sec{color:#0d2e31}
+
+.unita{position:relative;color:#142426;border-radius:26px;padding:22px clamp(18px,3vw,34px) 24px;margin-bottom:24px;margin-right:clamp(0px,7vw,84px);
+ background:linear-gradient(180deg,#f4f6f5 0,#dfe4e3 9%,#ced5d4 88%,#a9b3b2 100%);box-shadow:0 14px 0 -2px rgb(4 34 37/.55)}
+.unita::before{content:"";position:absolute;inset:7px;border-radius:20px;box-shadow:inset 0 0 0 1px rgb(255 255 255/.55);pointer-events:none}
+.unita::after{content:"";position:absolute;left:100%;top:calc(50% - 15px);width:60vw;height:30px;pointer-events:none;
+ background:linear-gradient(#9aa5a4,#6f7b7b) 0 50%/16px 30px no-repeat,linear-gradient(#e7eceb,#b9c2c1) 16px 50%/46px 22px no-repeat,linear-gradient(#102d30,#061c1e) 62px 50%/100% 11px no-repeat}
+.testa{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between}
+.testa p{font-size:15px;color:#3d5154}.testa .vel{margin-left:auto;font-weight:600;color:#0b3f44;font-variant-numeric:tabular-nums}
+.unita button{background:#0b3f44}
+.unita button.sec{background:rgb(255 255 255/.35);color:#0d2e31}
+.vol{position:relative;margin-top:18px;padding-top:18px;border-top:1px solid rgb(20 40 42/.2);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 24px;align-items:center}
+.vol h3{font-size:clamp(20px,2.6vw,26px);font-weight:700;overflow-wrap:anywhere;letter-spacing:-.01em}
+.vol .az{display:flex;flex-wrap:wrap;gap:10px;justify-content:end}
+.stato{display:flex;gap:10px;align-items:baseline;font-weight:600}
+.luce{flex:none;width:12px;height:12px;border-radius:50%;background:#8b9796;box-shadow:inset 0 0 0 1.5px rgb(10 30 32/.45)}
+.ro .luce{background:var(--corallo)}.rw .luce{background:#19c7ae}.attesa .luce{background:var(--corallo);animation:pulsa 1s infinite alternate}
+@keyframes pulsa{to{opacity:.25}}
+.barra{height:12px;border-radius:6px;background:#aab4b3;box-shadow:inset 0 1px 2px rgb(10 30 32/.45);overflow:hidden}
+.barra i{display:block;height:100%;background:#0b5d63}
+.spazio{font-size:14px;color:#3d5154;font-variant-numeric:tabular-nums}
+.vol .largo{grid-column:1/-1;max-width:74ch}
+.vol .avviso{background:#fff;border-radius:12px;padding:14px 16px;max-width:none}
+.vol .avviso .az{justify-content:start;margin-top:12px}
+.vuoto{border:2px dashed rgb(191 220 217/.5);border-radius:26px;padding:clamp(36px,7vw,72px) 24px;text-align:center}
+.vuoto p{max-width:46ch;margin:8px auto 0;color:#bfdcd9}
+
+#passi{list-style:none;padding:0;margin-top:18px;border-top:1px solid var(--line)}
+#passi li{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:4px 16px;align-items:center;padding:16px 0;border-bottom:1px solid var(--line)}
+#passi p{color:var(--soft);font-size:15px;max-width:72ch}
+#passi svg{width:26px;height:26px;align-self:start}
+#passi .az{display:flex;flex-wrap:wrap;gap:8px;justify-content:end}
+#passi li.poi h3,#passi li.poi svg{color:var(--soft)}
+.fatto button{background:transparent;color:var(--link);box-shadow:inset 0 0 0 1.5px currentColor}
+:root button.pr{background:light-dark(#0a4a50,#7fe3d4);color:light-dark(#fff,#08282b)}
+
+.formati{display:grid;margin-top:18px;border-top:1px solid var(--line)}
+.formati>div{display:grid;grid-template-columns:120px minmax(0,1fr) minmax(0,1fr);gap:4px 24px;padding:14px 0;border-bottom:1px solid var(--line);align-items:baseline}
+.formati b{font-size:19px}
+.formati .t{color:var(--soft);font-size:14px;padding-block:10px}
+.scura{background:var(--fill)}
+.rimedi{counter-reset:n;list-style:none;padding:0;margin-top:18px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:24px 36px}
+.rimedi p{color:var(--soft);margin-top:4px}
+.cmd{display:flex;gap:8px;align-items:center;margin-top:10px}
+.cmd code{flex:1;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:14px/1.4 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.cmd button{padding:0 14px}
+details{margin-top:14px}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-weight:600}
+summary::before{content:"";width:8px;height:8px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(-45deg);margin:0 12px 0 3px}
+details[open] summary::before{transform:rotate(45deg)}
+pre{margin:10px 0;overflow:auto;max-height:320px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:14px;font:13px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.piede{color:var(--soft);font-size:15px;max-width:80ch}.piede+.piede{margin-top:10px}
+.fila{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+@media(max-width:640px){
+ .unita{margin-right:0}.unita::after{display:none}
+ .vol{grid-template-columns:minmax(0,1fr)}.vol .az{justify-content:start}
+ #passi li{grid-template-columns:28px minmax(0,1fr)}#passi .az{grid-column:2;justify-content:start}
+ .formati>div{grid-template-columns:minmax(0,1fr)}.formati .t{display:none}
+ .formati span[data-l]::before{content:attr(data-l) ": ";color:var(--soft)}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<claude-header></claude-header>
+<main>
+<section id="dischi" class="band"><div class="in">
+  <div class="capo">
+    <div><h1>Dischi Windows</h1><p id="sotto">Salva file sui dischi NTFS dal tuo Mac.</p></div>
+    <button id="aggiorna" class="sec" type="button">Cerca di nuovo</button>
+  </div>
+  <div id="avvisi" aria-live="polite"></div>
+  <p id="voce" class="voce" role="status"></p>
+  <div id="lista"></div>
+</div></section>
+
+<section id="preparazione" class="band"><div class="in">
+  <h2 id="tpassi">Preparazione, una volta sola</h2>
+  <ol id="passi"></ol>
+</div></section>
+
+<section class="band scura"><div class="in">
+  <h2>Cosa può fare il Mac con ogni formato Windows</h2>
+  <div class="formati" id="formati"></div>
+</div></section>
+
+<section class="band" id="rimedi"><div class="in">
+  <h2>Se un disco NTFS resta in sola lettura</h2>
+  <p class="piede" style="margin-top:8px">Di solito vuol dire che Windows lo ha lasciato a metà di un lavoro. Scriverci adesso potrebbe rovinare i file, quindi l'app non forza mai. Si risolve da un PC Windows:</p>
+  <ol class="rimedi" id="lrimedi"></ol>
+</div></section>
+
+<section class="band scura"><div class="in">
+  <h2>Da sapere</h2>
+  <p class="piede" style="margin-top:10px">Il driver è <a href="https://github.com/tuxera/ntfs-3g">ntfs-3g</a> 2026.12.17 (licenza GPL 2), con due modifiche: una gli permette di funzionare su Mac senza estensioni del kernel, l'altra scrive a blocchi grandi per andare più veloce. Si appoggia a <a href="https://github.com/macfuse/macfuse">macFUSE</a>. Non è di Apple né di Microsoft: tieni sempre una seconda copia dei file importanti.</p>
+  <p class="piede">Resta più lento di un disco in formato Mac. Per un disco che usi sia su Mac sia su Windows e che puoi svuotare, exFAT è la scelta più semplice: funziona da solo su entrambi.</p>
+  <p class="piede">L'app non formatta e non ripara dischi. I dischi attivi restano attivi anche se chiudi la finestra: prima di staccare il cavo premi sempre Espelli.</p>
+  <details><summary>Dettagli tecnici</summary>
+    <pre id="registro">Ancora nessuna operazione.</pre>
+    <div class="fila"><button id="copia" class="sec" type="button">Copia i dettagli</button><button id="raccogli" class="sec" type="button" hidden>Leggi i registri del driver</button><button id="rimuovi" class="sec" type="button" hidden>Rimuovi driver e file dell'app</button></div>
+    <details><summary>Le modifiche al driver</summary><p class="piede">I file per ricostruire il driver dai sorgenti sono allegati a questa pagina, nella cartella sorgenti.</p><pre id="patch">Caricamento…</pre></details>
+    <details><summary>La licenza del driver (GPL 2)</summary><pre id="licenza">Caricamento…</pre></details>
+  </details>
+</div></section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

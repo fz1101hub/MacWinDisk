@@ -1,0 +1,396 @@
+#!/bin/sh
+# Dischi Windows: operazioni sui dischi NTFS (macOS 15.4 o successivo, macFUSE 5.5 o successivo).
+#
+# Regole che questo script non infrange mai:
+#   - non formatta, non ripara e non "forza" un disco: se Windows lo ha lasciato aperto resta in sola lettura;
+#   - tocca solo volumi NTFS su dischi esterni o rimovibili;
+#   - non scrive su un disco vero finche' la prova su un disco finto non e' riuscita su questo Mac;
+#   - dice "espulso" solo se il driver ha confermato di aver scritto tutto, e' uscito, e macOS ha espulso il disco;
+#   - cancella soltanto file suoi, dentro la cartella dell'app.
+#
+# Ogni comando stampa righe chiave=valore; l'ultima parola sta in "esito".
+set -u
+umask 022
+LC_ALL=C; export LC_ALL        # i nomi dei dischi si trattano come semplici byte
+PATH=${DISCHI_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}; export PATH
+BASE=${DISCHI_BASE:-"${HOME:?}/Library/Application Support/Dischi Windows"}
+VOLUMI=${DISCHI_VOLUMI:-/Volumes}
+MACFUSE=${DISCHI_MACFUSE:-/Library/Filesystems/macfuse.fs/Contents/Info.plist}
+MOTORE="$BASE/ntfs-3g"
+LAVORI="$BASE/lavori"
+OPZIONI="backend=fskit,local,no_detach,norecover,windows_names,streams_interface=openxattr"
+NOME_PROVA='Prova Dischi Windows'
+IO=$(id -u)
+VELOCE=1   # 1 = blocchi grandi sul disco "grezzo" (/dev/rdisk...), 0 = via normale; lo decide la prova
+
+fine() { echo "esito=$1"; [ $# -gt 1 ] && [ -n "$2" ] && printf '%s\n' "$2" | sed 's/^/dettaglio=/'; exit 0; }
+# L'unico punto dello script che cancella: solo file dentro la cartella dell'app.
+togli() { for t in "$@"; do case $t in "${BASE:?}"/?*) rm -f -- "${BASE:?}/${t#"$BASE"/}" ;; esac; done; }
+# disco_di ID: "disk4" sia per disk4 sia per disk4s1; fallisce se l'identificativo non e' valido.
+disco_di() { expr "$1" : '\(disk[0-9][0-9]*\)s[0-9][0-9]*$' \| "$1" : '\(disk[0-9][0-9]*\)$'; }
+etichetta() { echo "it.dischiwindows.$1"; }
+vivo() { pgrep -f "ntfs-3g /dev/$1 " >/dev/null 2>&1; }
+vivo_sul_disco() { pgrep -f "ntfs-3g /dev/$1(s[0-9]+)? " >/dev/null 2>&1; }
+
+# Informazioni su un disco: una sola chiamata, poi si leggono i campi. plutil puo' scrivere l'errore al posto
+# del valore quando la chiave manca, quindi conta il codice di uscita.
+leggi_info() { INFO=$(diskutil info -plist "$1" 2>/dev/null) || INFO=; case $INFO in *'>DeviceIdentifier<'*) ;; *) INFO= ;; esac; }
+# Il disco c'e' ancora? /dev/diskXsY non basta: resta finche' il driver lo tiene aperto, anche a cavo staccato.
+collegato() { diskutil info -plist "$1" 2>/dev/null | grep -q '>DeviceIdentifier<'; }
+campo() { v=$(printf '%s' "$INFO" | plutil -extract "$1" raw -o - - 2>/dev/null) && printf '%s' "$v"; return 0; }
+identita() { printf '%s' "$INFO" | grep -A1 -E '<key>(DiskUUID|VolumeUUID|VolumeName|Size|FilesystemType|WritableMedia|RemovableMediaOrExternalDevice|MediaName|IORegistryEntryName)</key>' | cksum; }
+
+# Versioni di macOS, macFUSE e driver, lette una volta sola per comando.
+ambiente() {
+  V_MACFUSE=$(plutil -extract CFBundleShortVersionString raw -o - "$MACFUSE" 2>/dev/null) || V_MACFUSE=
+  V_DRIVER=$(shasum -a 256 "$MOTORE" 2>/dev/null | cut -c1-64)
+  IMPRONTA="$(sw_vers -buildVersion)/$V_MACFUSE/$V_DRIVER"
+}
+# La prova vale per questa combinazione di macOS, macFUSE e driver: se ne cambia una, va rifatta.
+provato() { [ -f "$BASE/prova.ok" ] || return 1; r=$(cat "$BASE/prova.ok"); VELOCE=${r##* }; [ "$r" = "$IMPRONTA $VELOCE" ]; }
+
+# riga_montaggio PUNTO: la riga di "mount" del nostro volume. Il tipo sta dopo l'ultima parentesi aperta: il nome del
+# disco puo' contenere di tutto, anche " (ntfs". macOS puo' elencare gli accenti scomposti: si cercano entrambe le forme.
+riga_montaggio() {
+  scomposto=$(printf '%s' "$1" | iconv -f UTF-8 -t UTF-8-MAC 2>/dev/null) && [ -n "$scomposto" ] || scomposto=$1
+  mount | while IFS= read -r l; do
+    tipo=${l##* (}; resto=${l%" ($tipo"}
+    case $resto in *" on $1"|*" on $scomposto") ;; *) continue ;; esac
+    case $tipo in ntfs*|exfat*|msdos*|apfs*|hfs*|smbfs*|nfs*|afpfs*|webdav*|udf*|cd9660*|devfs*|autofs*) ;; *) printf '%s\n' "$l" ;; esac
+  done | tail -1
+}
+# Sola lettura: lo dice macOS, oppure il driver nel registro ("Mounted /dev/... (Read-Only, label ...").
+in_sola_lettura() { case ${1##* (} in *read-only*) return 0 ;; esac; grep -q '^Mounted [^(]*(Read-Only' "$LAVORI/$2.log" 2>/dev/null; }
+# Le righe del registro che possono contenere il nome del disco non vanno interpretate.
+messaggi() { grep -vE '^(chiusura=|Version|Requested device|Cmdline options|Mount options|Mounted |Unmounting |Closed |Ownership and perm|Permissions cache)' "$LAVORI/$1.log" 2>/dev/null; }
+registro() { messaggi "$1" | tail -12; }
+
+# entro SECONDI comando...: aspetta il comando ma non resta appeso. 124 = e' ancora in corso. Cio' che ha stampato e' in USCITA.
+entro() {
+  s=$(($1 * 5)); shift; u="$LAVORI/uscita.$$"; USCITA=
+  "$@" > "$u" 2>&1 < /dev/null & p=$!
+  while kill -0 $p 2>/dev/null; do [ $s -le 0 ] && return 124; sleep 0.2; s=$((s - 1)); done
+  wait $p; r=$?; USCITA=$(cat "$u"); togli "$u"; return $r
+}
+
+# Un'operazione alla volta, anche con due finestre aperte. Un blocco lasciato da un comando morto non conta.
+blocco_attivo() { p=$(cat "$LAVORI/blocco/pid" 2>/dev/null) && [ -n "$p" ] && ps -p "$p" -o args= 2>/dev/null | grep -q motore; }
+blocca() {
+  mkdir -p "$LAVORI"; n=$(($1 * 5))
+  while ! mkdir "$LAVORI/blocco" 2>/dev/null; do
+    if [ -f "$LAVORI/blocco/pid" ]; then blocco_attivo || { sblocca; continue; }
+    elif [ $n -le 0 ]; then sblocca; n=1; continue; fi
+    [ $n -le 0 ] && fine in_corso
+    sleep 0.2; n=$((n - 1))
+  done
+  echo $$ > "$LAVORI/blocco/pid"; trap sblocca EXIT; trap 'exit 1' HUP INT TERM
+}
+sblocca() { togli "$LAVORI/blocco/pid"; rmdir "$LAVORI/blocco" 2>/dev/null; }
+
+xml() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+
+# avvia ID PUNTO NOME: affida il driver a launchd, cosi' resta attivo anche se si chiude l'app.
+# Imposta MOTIVO (vuoto se va tutto bene) e MODO (rw / ro).
+avvia() {
+  id=$1; punto=$2; nome=$3; MOTIVO=; MODO=
+  mkdir -p "$LAVORI"; : > "$LAVORI/$id.log"; printf '%s\n' "$punto" > "$LAVORI/$id.punto"; togli "$LAVORI/$id.spazio"
+  # I driver recenti scrivono "Closed" quando hanno finito davvero: se poi la riga manca, qualcosa puo' essere andato perso.
+  grep -q 'Closed %s: all data written' "$MOTORE" && echo chiusura=certa > "$LAVORI/$id.log"
+  cat > "$LAVORI/$id.plist" <<FINE
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$(etichetta "$id")</string>
+<key>ProgramArguments</key><array>
+<string>$(xml "$MOTORE")</string><string>/dev/$id</string><string>$(xml "$punto")</string>
+<string>-o</string><string>$(xml "$OPZIONI,volname=$nome")</string></array>
+<key>EnvironmentVariables</key><dict><key>NTFS3G_RAW</key><string>$VELOCE</string></dict>
+<key>RunAtLoad</key><true/>
+<key>ProcessType</key><string>Interactive</string>
+<key>ExitTimeOut</key><integer>120</integer>
+<key>StandardOutPath</key><string>$(xml "$LAVORI/$id.log")</string>
+<key>StandardErrorPath</key><string>$(xml "$LAVORI/$id.log")</string>
+</dict></plist>
+FINE
+  launchctl bootout "gui/$IO/$(etichetta "$id")" >/dev/null 2>&1
+  if ! err=$(launchctl bootstrap "gui/$IO" "$LAVORI/$id.plist" 2>&1); then MOTIVO=launchd; echo "$err" >> "$LAVORI/$id.log"; ferma "$id"; return; fi
+  i=0; fermo=0
+  while [ $i -lt 80 ]; do
+    riga=$(riga_montaggio "$punto")
+    if [ -n "$riga" ]; then
+      if in_sola_lettura "$riga" "$id"; then MODO=ro; perche "$id"; else MODO=rw; fi
+      return
+    fi
+    if vivo "$id"; then fermo=0; else fermo=$((fermo + 1)); [ $fermo -ge 4 ] && break; fi
+    sleep 0.5; i=$((i + 1))
+  done
+  perche "$id"; [ -n "$MOTIVO" ] || MOTIVO=sconosciuto
+  ferma "$id"
+}
+
+# Traduce i messaggi del driver e di macFUSE in un motivo.
+perche() {
+  t=$(messaggi "$1")
+  codice=$(launchctl print "gui/$IO/$(etichetta "$1")" 2>/dev/null | sed -n 's/.*last exit code = \([0-9][0-9]*\).*/\1/p' | head -1)
+  case $t in
+    *'is hibernated'*) MOTIVO=ibernato ;;
+    *'unclean file system'*|*'safely powered'*|*'unsafe state'*) MOTIVO=aperto ;;
+    *'Operation not permitted'*) MOTIVO=accesso ;;
+    *'Permission denied'*) MOTIVO=permesso ;;
+    *'xtension not enabled'*|*'xtension not found'*|*'equires approval'*) MOTIVO=estensione ;;
+    *'inconsistent'*|*'is corrupt'*) MOTIVO=rovinato ;;
+    *'Library not loaded'*) MOTIVO=macfuse ;;
+    *) case $codice in 21) MOTIVO=estensione ;; 13) MOTIVO=rovinato ;; 19) MOTIVO=permesso ;; esac ;;
+  esac
+}
+
+ferma() { launchctl bootout "gui/$IO/$(etichetta "$1")" >/dev/null 2>&1; togli "$LAVORI/$1.plist" "$LAVORI/$1.punto" "$LAVORI/$1.spazio" "$LAVORI/$1.finto"; }
+
+# perdite ID: a driver uscito, stampa perche' delle scritture potrebbero mancare. Niente = tutto scritto.
+perdite() {
+  l="$LAVORI/$1.log"
+  grep -q '^Mounted ' "$l" 2>/dev/null || return 0
+  grep -q '^Mounted [^(]*(Read-Only' "$l" && return 0
+  grep -E '^(Failed to (write|sync|fsync|close|flush)|Error writing|MFT record sync failed)' "$l" | sort -u | tail -3
+  grep -q '^chiusura=certa' "$l" && ! grep -q '^Closed ' "$l" && echo "Il driver si e' fermato senza confermare di aver chiuso il disco."
+  return 0
+}
+
+# chiudi ID [TENTATIVI]: smonta e aspetta che il driver abbia finito di scrivere.
+# 0 = chiuso davvero, 1 = in uso, 2 = sta ancora scrivendo, 3 = chiuso ma delle scritture potrebbero mancare.
+chiudi() {
+  punto=$(cat "$LAVORI/$1.punto" 2>/dev/null) || punto=; ERRORE=; n=${2:-3}
+  while [ -n "$punto" ] && [ -n "$(riga_montaggio "$punto")" ]; do    # dopo una copia macOS tiene spesso occupato il disco: si insiste un po'
+    entro 120 diskutil unmount "$punto"; r=$?
+    [ $r = 0 ] && break
+    [ $r = 124 ] && return 2
+    ERRORE=$USCITA
+    entro 60 umount "$punto"; r=$?
+    [ $r = 0 ] && break
+    [ $r = 124 ] && return 2
+    n=$((n - 1)); [ $n -le 0 ] && return 1
+    sleep 1
+  done
+  i=0
+  while vivo "$1"; do
+    [ $i -ge 240 ] && return 2
+    sleep 0.5; i=$((i + 1))
+  done
+  ERRORE=$(perdite "$1"); ferma "$1"
+  [ -z "$ERRORE" ] || return 3
+}
+
+# sgombra ID: toglie quello che resta di un disco staccato o di un driver fermato. 1 = il disco e' ancora in uso.
+sgombra() {
+  punto=$(cat "$LAVORI/$1.punto" 2>/dev/null) || return 0
+  vivo "$1" && era_vivo=1 || era_vivo=0
+  chiudi "$1" 2; r=$?
+  [ $r = 1 ] || [ $r = 2 ] || return 0
+  [ $era_vivo = 1 ] && collegato "$1" && return 1
+  entro 20 umount -f "$punto"               # qui il disco o il driver non c'e' piu': non si forza niente che si possa rovinare
+  entro 20 launchctl bootout "gui/$IO/$(etichetta "$1")"
+  ERRORE=$(perdite "$1"); ferma "$1"
+}
+
+# Byte letti e scritti finora da ogni disco, come li conta macOS: la pagina ne ricava la velocita'.
+traffico() {
+  ioreg -r -c IOBlockStorageDriver -d 2 -l -w 0 2>/dev/null | awk '
+    /"Statistics" = / { l = s = ""; if (match($0, /"Bytes \(Read\)"=[0-9]+/)) l = substr($0, RSTART + 15, RLENGTH - 15); if (match($0, /"Bytes \(Write\)"=[0-9]+/)) s = substr($0, RSTART + 16, RLENGTH - 16) }
+    /"BSD Name" = "disk[0-9]+"/ { n = $0; sub(/.*= "/, "", n); sub(/".*/, "", n); if (l != "" && s != "") print "traffico=" n "|" l "|" s; l = s = "" }'
+}
+# I registri dei dischi che non si usano da un mese non servono piu'.
+sfoltisci() {
+  for f in "$LAVORI"/*.log; do
+    [ -n "$(find "$f" -mtime +30 2>/dev/null)" ] && ! [ -f "${f%.log}.punto" ] && togli "$f"
+  done
+}
+
+punto_libero() { p="$VOLUMI/$1"; n=2; while [ -e "$p" ]; do p="$VOLUMI/$1 $n"; n=$((n + 1)); done; printf '%s' "$p"; }
+# Un nome adatto a una cartella: senza separatori, non vuoto e non troppo lungo.
+nome_pulito() {
+  x=$(printf '%s' "$1" | tr -d '/:,\\"' | tr -d '[:cntrl:]' | sed 's/^[. ]*//; s/ *$//')
+  [ "$(printf '%s' "$x" | wc -c)" -gt 120 ] && x=$(printf '%s' "$x" | cut -b1-120 | iconv -c -f UTF-8 -t UTF-8 2>/dev/null | tr -d '\n')
+  printf '%s' "${x:-NTFS}"
+}
+
+# una_prova VELOCE: stesso percorso di un disco vero, ma su un'immagine di pochi MB nella cartella dell'app.
+una_prova() {
+  VELOCE=$1; im="$BASE/prova.img"; d=
+  [ -s "$BASE/prova-vuota.img" ] || fine immagine
+  cp "$BASE/prova-vuota.img" "$im" || fine immagine
+  sul() { hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$im" 2>&1 | sed -n '1s|^/dev/\(disk[0-9]*\).*|\1|p'; }
+  stacca() { hdiutil detach "/dev/$d" >/dev/null 2>&1 || { sleep 1; hdiutil detach -force "/dev/$d" >/dev/null 2>&1; }; }
+  # Anche se l'app si chiude a meta', il disco finto non deve restare collegato.
+  pulisci_prova() { [ -n "$d" ] && { [ -f "$LAVORI/$d.punto" ] && chiudi "$d" 1; ferma "$d"; stacca; }; togli "$im" "$BASE/prova.dati"; }
+  trap pulisci_prova EXIT; trap 'exit 1' HUP INT TERM
+  d=$(sul); [ -n "$d" ] || fine immagine
+  : > "$LAVORI/$d.finto"; avvia "$d" "$(punto_libero "$NOME_PROVA")" "$NOME_PROVA"
+  [ "$MODO" = rw ] || fine "${MOTIVO:-sconosciuto}" "$(registro "$d")"
+  echo passo=montato
+  head -c 3000000 /dev/urandom > "$BASE/prova.dati"
+  c="${punto:?}/Cartella di città"
+  if ! err=$( { mkdir "$c" && cp "$BASE/prova.dati" "$c/perché.bin" && echo ciao > "$punto/uno.txt" && mv "$punto/uno.txt" "$punto/due.txt" && echo altro >> "$punto/due.txt" && echo via > "$punto/tre.txt" && rm "${punto:?}/tre.txt"; } 2>&1 ); then
+    fine scrittura_fallita "$err"
+  fi
+  echo passo=scritto
+  chiudi "$d" 15
+  case $? in 0) ;; 3) fine scrittura_fallita "$ERRORE" ;; *) fine chiusura_fallita "$ERRORE" ;; esac
+  # Si riapre da zero: conta quello che e' finito sul disco, non quello che era in memoria.
+  stacca || fine chiusura_fallita "Il disco finto non si e' staccato."
+  d=; d=$(sul); [ -n "$d" ] || fine immagine
+  : > "$LAVORI/$d.finto"; avvia "$d" "$(punto_libero "$NOME_PROVA")" "$NOME_PROVA"
+  c="$punto/Cartella di città"
+  { [ "$MODO" = rw ] && cmp -s "$BASE/prova.dati" "$c/perché.bin" && [ "$(cat "$punto/due.txt")" = "$(printf 'ciao\naltro')" ] && [ ! -e "$punto/tre.txt" ] && [ ! -e "$punto/uno.txt" ]; } \
+    || fine rilettura_fallita "$(registro "$d")"
+  chiudi "$d" 15
+  case $? in 0) ;; 3) fine rilettura_fallita "$ERRORE" ;; *) fine chiusura_fallita "$ERRORE" ;; esac
+  fine ok
+}
+
+case ${1:-} in
+stato)
+  ambiente
+  echo "macos=$(sw_vers -productVersion)"
+  [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo arch=arm64 || echo arch=x86_64
+  echo "macfuse=$V_MACFUSE"
+  echo "motore=$V_DRIVER"
+  [ -s "$BASE/prova-vuota.img" ] && echo immagine=ok || echo immagine=no
+  provato && echo prova=ok || echo prova=no
+  echo "veloce=$VELOCE"
+  blocco_attivo && attivo=1 || attivo=0; attivi=0
+  lista=$(diskutil list -plist)
+  for f in "$LAVORI"/*.punto; do
+    [ -f "$f" ] || continue
+    id=$(basename "$f" .punto); punto=$(cat "$f") || continue
+    [ -f "$LAVORI/$id.finto" ] && continue               # il disco finto della prova
+    riga=$(riga_montaggio "$punto"); MOTIVO=
+    if vivo "$id"; then
+      if [ -z "$riga" ]; then [ $attivo = 1 ] && continue; m=chiusura
+      elif case $lista in *"<string>$id</string>"*) false ;; *) ! collegato "$id" ;; esac; then m=staccato
+      elif in_sola_lettura "$riga" "$id"; then m=ro; perche "$id"
+      else m=rw; fi
+    else
+      blocco_attivo && continue                          # un altro comando lo sta avviando o chiudendo
+      if [ -z "$riga" ] && [ -z "$(perdite "$id")" ]; then ferma "$id"; continue; fi    # chiuso bene da un'altra parte
+      m=interrotto                                       # il driver non c'e' piu' e non ha confermato di aver scritto tutto
+    fi
+    echo "lavoro=$id|$m|$MOTIVO|$(printf '%s' "$riga" | grep -c .)|$punto"
+    case $m in rw|ro) attivi=1 ;; *) continue ;; esac
+    # Lo spazio libero si chiede a parte: se il disco e' bloccato, "df" non deve bloccare anche l'app.
+    p=$(cat "$LAVORI/$id.df" 2>/dev/null) && kill -0 "$p" 2>/dev/null || {
+      { df -Pk "$punto" > "$LAVORI/$id.spazio.n" 2>/dev/null && mv "$LAVORI/$id.spazio.n" "$LAVORI/$id.spazio"; togli "$LAVORI/$id.df"; } < /dev/null > /dev/null 2>&1 &
+      echo $! > "$LAVORI/$id.df"; [ -f "$LAVORI/$id.spazio" ] || sleep 0.3
+    }
+    [ -f "$LAVORI/$id.spazio" ] && echo "spazio=$id|$(tail -1 "$LAVORI/$id.spazio" | sed 's/.* \([0-9][0-9]*\)  *[0-9][0-9]*  *\([0-9][0-9]*\)  *[0-9]*%.*/\1|\2/')"
+  done
+  [ $attivi = 1 ] && traffico
+  echo "montaggi=$(mount | grep '^/dev/' | cksum | tr -d ' ')"
+  echo "dischi=$(printf '%s' "$lista" | cksum | tr -d ' ')"
+  fine ok ;;
+
+elenco)   # le partizioni non di Apple, una <plist> dopo l'altra: le legge la pagina
+  diskutil list -plist | grep -oE '<string>disk[0-9]+(s[0-9]+)?</string>' | sed 's/<[^>]*>//g' | sort -u | while read -r id; do
+    [ -f "$LAVORI/$id.finto" ] && { vivo "$id" || blocco_attivo; } && continue
+    info=$(diskutil info -plist "$id" 2>/dev/null) || continue
+    case $info in *'>Apple_'*|*'E7B57692-6901-4734-AFFA-3ECD935F5C4E'*|*'<string>apfs</string>'*|*'<string>EFI</string>'*|*'>Microsoft Reserved'*) continue ;; esac
+    printf '%s\n' "$info"
+  done ;;
+
+monta)
+  d=${2:-}; intero=$(disco_di "$d") || fine non_valido "$d"
+  ambiente; provato || fine prova_mancante
+  leggi_info "$d"
+  [ "$(campo FilesystemType)" = ntfs ] || fine non_ntfs
+  [ "$(campo RemovableMediaOrExternalDevice)" = true ] || fine interno
+  [ "$(campo WritableMedia)" = false ] && fine protetto
+  vivo "$d" && fine gia_attivo
+  nome=$(nome_pulito "$(campo VolumeName)")
+  mkdir -p "$LAVORI"
+  if [ -n "$(campo MountPoint)" ]; then
+    entro 60 diskutil unmount "$d" || fine occupato "$USCITA"
+    leggi_info "$d"
+  fi
+  chi=$(identita)
+  # Unico passaggio da amministratore: dare a questo utente l'accesso a questa sola partizione, e solo per il tempo che serve.
+  # Appena il driver l'ha aperta (o dopo un minuto, se non parte) torna di root: al driver basta averla aperta una volta.
+  # ("ntfs-3[g]" trova il driver ma non questo stesso comando.)
+  nodi="/dev/$d"; [ "$VELOCE" = 1 ] && nodi="$nodi /dev/r$d"   # la stessa partizione, vista nei due modi
+  if ! err=$(osascript -e "do shell script \"/usr/sbin/chown $IO $nodi || exit 1; { for i in \$(/usr/bin/jot 60); do /bin/sleep 1; /usr/bin/pgrep -f 'ntfs-3[g] /dev/$d ' && /bin/sleep 15 && break; done; /usr/sbin/chown 0 $nodi; } >/dev/null 2>&1 </dev/null &\" with prompt \"Dischi Windows vuole scrivere sul disco NTFS collegato ($d).\" with administrator privileges" 2>&1); then
+    diskutil mount "$d" >/dev/null 2>&1
+    case $err in *-128*) fine annullato ;; *) fine permesso "$err" ;; esac
+  fi
+  # La richiesta puo' restare aperta a lungo: nel frattempo il disco puo' essere stato cambiato, o attivato da un'altra finestra.
+  blocca 20; sfoltisci
+  vivo "$d" && fine gia_attivo
+  leggi_info "$d"; [ -n "$INFO" ] && [ "$(identita)" = "$chi" ] || fine cambiato
+  vivo_sul_disco "$intero" || togli "$LAVORI/$intero.persi"
+  avvia "$d" "$(punto_libero "$nome")" "$nome"
+  if [ -z "$MODO" ]; then
+    r=$(registro "$d"); diskutil mount "$d" >/dev/null 2>&1   # si torna alla sola lettura di macOS
+    fine "$MOTIVO" "$r"
+  fi
+  mount | grep -q "^/dev/$d on .* (ntfs" && echo avviso=doppio
+  echo "punto=$punto"
+  [ $MODO = rw ] && fine scrittura
+  echo "motivo=$MOTIVO"; fine sola_lettura "$(registro "$d")" ;;
+
+espelli)
+  d=${2:-}; intero=$(disco_di "$d") || fine non_valido "$d"
+  blocca 5
+  leggi_info "$intero"; [ -n "$INFO" ] || fine staccato
+  [ "$(campo RemovableMediaOrExternalDevice)" = true ] || fine interno
+  for f in "$LAVORI/$intero.punto" "$LAVORI/$intero"s*.punto; do     # tutte le partizioni attive dello stesso disco
+    [ -f "$f" ] || continue
+    chiudi "$(basename "$f" .punto)"
+    case $? in 1) fine occupato "$ERRORE" ;; 2) fine in_scrittura ;; 3) printf '%s\n' "$ERRORE" >> "$LAVORI/$intero.persi" ;; esac
+  done
+  vivo_sul_disco "$intero" && fine in_scrittura
+  entro 60 diskutil eject "$intero"; r=$?
+  [ $r = 124 ] && fine in_scrittura
+  [ $r = 0 ] || fine occupato "$USCITA"       # se qualcosa e' andato perso resta annotato per il prossimo tentativo
+  persi=$(cat "$LAVORI/$intero.persi" 2>/dev/null); togli "$LAVORI/$intero.persi"
+  [ -n "$persi" ] && fine dati_persi "$persi"
+  fine espulso ;;
+
+libera)   # dopo un disco staccato senza espellerlo, o un driver fermato: si toglie quello che resta
+  d=${2:-}; disco_di "$d" >/dev/null || fine non_valido "$d"
+  blocca 5
+  [ -f "$LAVORI/$d.punto" ] || fine ok
+  sgombra "$d" || fine occupato "$ERRORE"
+  collegato "$d" && diskutil mount "$d" >/dev/null 2>&1
+  [ -n "$ERRORE" ] && fine dati_persi "$ERRORE"
+  fine ok ;;
+
+prova)
+  blocca 5
+  togli "$BASE/prova.ok" "$LAVORI/veloce.log"; ambiente
+  for f in "$LAVORI"/*.finto; do          # resti di una prova interrotta
+    [ -f "$f" ] || continue
+    x=$(basename "$f" .finto); vivo "$x" && resto=1 || resto=0
+    sgombra "$x"; togli "$f"; [ $resto = 1 ] && hdiutil detach "/dev/$x" >/dev/null 2>&1
+  done
+  esito=$(una_prova 1); v=1
+  case $esito in
+    *esito=ok*|*esito=immagine*|*esito=estensione*|*esito=accesso*|*esito=macfuse*|*esito=launchd*|*esito=chiusura_fallita*) ;;
+    *) # qui la via veloce non funziona: si riprova con quella normale, e se va si usa quella
+      { echo "La via veloce non e' riuscita:"; printf '%s\n' "$esito"; } > "$LAVORI/veloce.log"
+      esito=$(una_prova 0); v=0 ;;
+  esac
+  case $esito in *esito=ok*) echo "$IMPRONTA $v" > "$BASE/prova.ok"; echo "veloce=$v" ;; esac
+  printf '%s\n' "$esito" ;;
+
+registri)
+  ambiente; sw_vers; echo "macFUSE $V_MACFUSE"; mount | grep '^/dev/' | grep -v apfs
+  for f in "$LAVORI"/*.log; do [ -f "$f" ] && { echo "--- $(basename "$f")"; tail -40 "$f"; }; done
+  exit 0 ;;
+
+rimuovi)
+  blocca 5
+  for f in "$LAVORI"/*.punto; do [ -f "$f" ] && vivo "$(basename "$f" .punto)" && fine dischi_attivi; done
+  togli "$LAVORI"/*.plist "$LAVORI"/*.punto "$LAVORI"/*.log "$LAVORI"/*.persi "$LAVORI"/*.spazio "$LAVORI"/*.spazio.n "$LAVORI"/*.df "$LAVORI"/*.finto "$LAVORI"/uscita.*
+  togli "$BASE/prova.ok" "$BASE/prova.img" "$BASE/prova.dati" "$BASE/prova-vuota.img" "$BASE/ntfs-3g.nuovo" "$BASE/motore.sh.nuovo" "$MOTORE" "$BASE/motore.sh"
+  sblocca; rmdir "$LAVORI" "$BASE" 2>/dev/null
+  fine ok ;;
+
+*) fine comando_sconosciuto ;;
+esac
